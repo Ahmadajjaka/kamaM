@@ -1,0 +1,563 @@
+package com.example.ui.viewmodel
+
+import android.content.Context
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.core.notifications.AlertCheckRunner
+import com.example.core.printing.EscPosPrinterManager
+import com.example.core.printing.PdfInvoiceGenerator
+import com.example.data.local.entity.AuditLogEntity
+import com.example.data.local.entity.CapitalEntity
+import com.example.data.local.entity.CashClosingEntity
+import com.example.data.local.entity.CategoryEntity
+import com.example.data.local.entity.CustomerEntity
+import com.example.data.local.entity.DebtEntity
+import com.example.data.local.entity.ExpenseEntity
+import com.example.data.local.entity.NotificationEntity
+import com.example.data.local.entity.OwnerWithdrawalEntity
+import com.example.data.local.entity.PaymentEntity
+import com.example.data.local.entity.ProductEntity
+import com.example.data.local.entity.PurchaseInvoiceEntity
+import com.example.data.local.entity.ReturnEntity
+import com.example.data.local.entity.SalesInvoiceEntity
+import com.example.data.local.entity.SalesInvoiceItemEntity
+import com.example.data.local.entity.SupplierEntity
+import com.example.data.local.entity.UserEntity
+import com.example.data.preferences.PreferencesRepository
+import com.example.data.repository.AuthRepository
+import com.example.data.repository.InventoryRepository
+import com.example.data.repository.PurchaseLineInput
+import com.example.data.repository.TransactionRepository
+import com.example.domain.engine.NumberFormatter
+import com.example.domain.model.CurrencyCode
+import com.example.domain.model.PaperWidthMm
+import com.example.domain.model.PaymentMethodType
+import com.example.domain.model.PrinterConnectionType
+import com.example.domain.model.WorkerPermissions
+import com.google.firebase.auth.FirebaseUser
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.io.File
+import javax.inject.Inject
+
+data class BackofficeUiState(
+    val salesInvoices: List<SalesInvoiceEntity> = emptyList(),
+    val salesItems: List<SalesInvoiceItemEntity> = emptyList(),
+    val purchaseInvoices: List<PurchaseInvoiceEntity> = emptyList(),
+    val returns: List<ReturnEntity> = emptyList(),
+    val customers: List<CustomerEntity> = emptyList(),
+    val suppliers: List<SupplierEntity> = emptyList(),
+    val categories: List<CategoryEntity> = emptyList(),
+    val products: List<ProductEntity> = emptyList(),
+    val inventoryCostValueUsd: Double = 0.0,
+    val activeProductsCount: Int = 0,
+    val debts: List<DebtEntity> = emptyList(),
+    val payments: List<PaymentEntity> = emptyList(),
+    val expenses: List<ExpenseEntity> = emptyList(),
+    val withdrawals: List<OwnerWithdrawalEntity> = emptyList(),
+    val capitalEntries: List<CapitalEntity> = emptyList(),
+    val cashClosings: List<CashClosingEntity> = emptyList(),
+    val notifications: List<NotificationEntity> = emptyList(),
+    val unreadNotifications: Int = 0,
+    val auditLogs: List<AuditLogEntity> = emptyList(),
+    val users: List<UserEntity> = emptyList(),
+    val currentExchangeRate: Double = 13500.0
+)
+
+@OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
+@HiltViewModel
+class InvoicesAndFinanceViewModel @Inject constructor(
+    private val transactionRepository: TransactionRepository,
+    private val inventoryRepository: InventoryRepository,
+    private val authRepository: AuthRepository,
+    private val preferencesRepository: PreferencesRepository,
+    private val pdfGenerator: PdfInvoiceGenerator,
+    private val printerManager: EscPosPrinterManager,
+    private val alertCheckRunner: AlertCheckRunner
+) : ViewModel() {
+
+    private val _statusMessage = MutableStateFlow<String?>(null)
+    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+
+    private val _pdfToShare = MutableStateFlow<File?>(null)
+    val pdfToShare: StateFlow<File?> = _pdfToShare.asStateFlow()
+
+    private val _selectedSaleItems = MutableStateFlow<List<SalesInvoiceItemEntity>>(emptyList())
+    val selectedSaleItems: StateFlow<List<SalesInvoiceItemEntity>> = _selectedSaleItems.asStateFlow()
+
+    private val _purchaseProductQuery = MutableStateFlow("")
+    private val _purchaseCategoryId = MutableStateFlow<String?>(null)
+    val purchasePickerProducts: StateFlow<List<ProductEntity>> = combine(
+        _purchaseProductQuery.debounce { if (it.isBlank()) 0L else 150L },
+        _purchaseCategoryId
+    ) { q, catId -> q to catId }
+        .flatMapLatest { (q, catId) ->
+            inventoryRepository.observeProductsPaged(
+                query = q,
+                categoryId = catId,
+                onlyInStock = false,
+                limit = 40
+            )
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val rateAndInventorySummaryFlow = inventoryRepository.latestRate.flatMapLatest { rate ->
+        val rateVal = rate?.usdToSypRate ?: 13500.0
+        inventoryRepository.observeInventorySummaryStats(rateVal, 0L).map { summary ->
+            rateVal to summary
+        }
+    }
+
+    private val invoicesFlow = combine(
+        transactionRepository.salesInvoices,
+        transactionRepository.allSalesItems,
+        transactionRepository.purchaseInvoices,
+        transactionRepository.returns,
+        rateAndInventorySummaryFlow
+    ) { sales, salesItems, pur, rets, rateAndSummary ->
+        arrayOf<Any?>(sales, salesItems, pur, rets, rateAndSummary.first, rateAndSummary.second)
+    }
+
+    private val partyDebtFlow = combine(
+        transactionRepository.customers,
+        transactionRepository.suppliers,
+        transactionRepository.debts,
+        transactionRepository.payments,
+        transactionRepository.expenses
+    ) { c, s, d, p, e ->
+        Triple(c to s, d to p, e)
+    }
+
+    private val ledgerAdminFlow = combine(
+        transactionRepository.withdrawals,
+        transactionRepository.capitalEntries,
+        transactionRepository.cashClosings,
+        transactionRepository.notifications,
+        combine(transactionRepository.auditLogs, authRepository.allUsers) { a, u -> a to u }
+    ) { w, cap, close, notifs, auditUsers ->
+        Triple(w to cap, close to notifs, auditUsers)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    val uiState: StateFlow<BackofficeUiState> = combine(
+        invoicesFlow,
+        partyDebtFlow,
+        ledgerAdminFlow,
+        inventoryRepository.categories
+    ) { inv, party, admin, cats ->
+        val unread = admin.second.second.count { !it.isRead }
+        val invSummary = inv[5] as com.example.data.local.dao.InventorySummaryStatsRow
+        BackofficeUiState(
+            salesInvoices = inv[0] as List<SalesInvoiceEntity>,
+            salesItems = inv[1] as List<SalesInvoiceItemEntity>,
+            purchaseInvoices = inv[2] as List<PurchaseInvoiceEntity>,
+            returns = inv[3] as List<ReturnEntity>,
+            products = emptyList(),
+            categories = cats,
+            inventoryCostValueUsd = invSummary.totalCostUsd,
+            activeProductsCount = invSummary.totalCount,
+            currentExchangeRate = inv[4] as Double,
+            customers = party.first.first,
+            suppliers = party.first.second,
+            debts = party.second.first,
+            payments = party.second.second,
+            expenses = party.third,
+            withdrawals = admin.first.first,
+            capitalEntries = admin.first.second,
+            cashClosings = admin.second.first,
+            notifications = admin.second.second,
+            unreadNotifications = unread,
+            auditLogs = admin.third.first,
+            users = admin.third.second
+        )
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BackofficeUiState())
+
+    fun clearMessage() { _statusMessage.value = null }
+    fun clearPdf() { _pdfToShare.value = null }
+    fun setPurchaseProductQuery(query: String) { _purchaseProductQuery.value = query }
+    fun setPurchaseCategoryFilter(categoryId: String?) { _purchaseCategoryId.value = categoryId }
+
+    suspend fun findExistingProductForPurchase(
+        nameOrQuery: String,
+        barcode: String? = null
+    ): ProductEntity? = inventoryRepository.findExistingProductForPurchase(nameOrQuery, barcode)
+
+    fun loadSaleItems(invoiceId: String) {
+        viewModelScope.launch {
+            _selectedSaleItems.value = transactionRepository.getSalesInvoiceItems(invoiceId)
+        }
+    }
+
+    fun printThermalSale(invoice: SalesInvoiceEntity) {
+        viewModelScope.launch {
+            val items = transactionRepository.getSalesInvoiceItems(invoice.id)
+            val prefs = preferencesRepository.preferences.first()
+            printerManager.printThermalInvoice(invoice, items, prefs)
+                .onSuccess { _statusMessage.value = "تمت طباعة الفاتورة #${invoice.invoiceNumber}" }
+                .onFailure { _statusMessage.value = "تعذر الطباعة الحرارية: ${it.localizedMessage}" }
+        }
+    }
+
+    fun printA4Sale(context: Context, invoice: SalesInvoiceEntity) {
+        viewModelScope.launch {
+            val items = transactionRepository.getSalesInvoiceItems(invoice.id)
+            val customer = invoice.customerId?.let { transactionRepository.getCustomerById(it) }
+            val prefs = preferencesRepository.preferences.first()
+            printerManager.printA4ViaAndroidPrintService(
+                context,
+                invoice,
+                items,
+                prefs,
+                customerPhone = customer?.phone,
+                customerAddress = customer?.address
+            )
+        }
+    }
+
+    fun shareSalePdf(invoice: SalesInvoiceEntity) {
+        viewModelScope.launch {
+            val items = transactionRepository.getSalesInvoiceItems(invoice.id)
+            val customer = invoice.customerId?.let { transactionRepository.getCustomerById(it) }
+            val prefs = preferencesRepository.preferences.first()
+            _pdfToShare.value = pdfGenerator.generateSalesInvoicePdf(
+                invoice,
+                items,
+                prefs,
+                customerPhone = customer?.phone,
+                customerAddress = customer?.address
+            )
+        }
+    }
+
+    fun sharePurchasePdf(invoice: PurchaseInvoiceEntity) {
+        viewModelScope.launch {
+            val items = transactionRepository.getPurchaseInvoiceItems(invoice.id)
+            val prefs = preferencesRepository.preferences.first()
+            _pdfToShare.value = pdfGenerator.generatePurchaseInvoicePdf(invoice, items, prefs)
+        }
+    }
+
+    fun cancelSaleInvoice(invoiceId: String) {
+        viewModelScope.launch {
+            val session = authRepository.activeSession.value ?: return@launch
+            if (!session.permissions.canCancelInvoice) {
+                _statusMessage.value = "إلغاء الفواتير محصور بالمدير أو المخوّلين فقط"
+                return@launch
+            }
+            transactionRepository.cancelSalesInvoice(invoiceId, session.user.id, session.user.name)
+                .onSuccess { _statusMessage.value = "تم إلغاء الفاتورة وإرجاع المخزون" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun createPurchaseInvoice(
+        lines: List<PurchaseLineInput>,
+        supplierId: String?,
+        supplierName: String,
+        displayCurrency: CurrencyCode,
+        paymentMethod: PaymentMethodType,
+        paidAmount: Double,
+        discount: Double,
+        notes: String?,
+        debtDueDateAt: Long? = null
+    ) {
+        viewModelScope.launch {
+            val user = authRepository.activeSession.value?.user ?: return@launch
+            transactionRepository.completePurchase(
+                lines, supplierId, supplierName, displayCurrency, paymentMethod, paidAmount, discount, notes, user.id, user.name, debtDueDateAt
+            ).onSuccess {
+                _statusMessage.value = "تم تسجيل فاتورة الشراء #${it.invoiceNumber} وتحديث المخزون ومتوسط التكلفة ✓"
+            }.onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun processReturn(isSaleReturn: Boolean, invoiceId: String, productId: String, qty: Double, reason: String?) {
+        viewModelScope.launch {
+            val user = authRepository.activeSession.value?.user ?: return@launch
+            transactionRepository.processReturn(isSaleReturn, invoiceId, productId, qty, reason, user.id, user.name)
+                .onSuccess { _statusMessage.value = "تم تسجيل المرتجع #${it.returnNumber} وتحديث المخزون ✓" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun addCustomer(name: String, phone: String?, address: String?, creditLimitUsd: Double?) {
+        viewModelScope.launch {
+            val user = authRepository.activeSession.value?.user ?: return@launch
+            transactionRepository.saveCustomer(name, phone, address, creditLimitUsd, user.id)
+                .onSuccess { _statusMessage.value = "تمت إضافة الزبون: ${it.name}" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun addSupplier(
+        name: String,
+        phone: String?,
+        address: String?,
+        onCreated: (SupplierEntity) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val user = authRepository.activeSession.value?.user ?: return@launch
+            transactionRepository.saveSupplier(name, phone, address, user.id)
+                .onSuccess {
+                    _statusMessage.value = "تمت إضافة المورّد: ${it.name}"
+                    onCreated(it)
+                }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun deleteSupplier(supplierId: String, onDeleted: () -> Unit = {}) {
+        viewModelScope.launch {
+            val user = authRepository.activeSession.value?.user ?: return@launch
+            transactionRepository.deleteSupplier(supplierId, user.id, user.name)
+                .onSuccess {
+                    _statusMessage.value = "تم حذف/أرشفة المورّد بنجاح مع حفظ الفواتير السابقة"
+                    onDeleted()
+                }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun payDebt(debtId: String, amount: Double, currency: CurrencyCode, note: String?) {
+        viewModelScope.launch {
+            val user = authRepository.activeSession.value?.user ?: return@launch
+            transactionRepository.recordDebtPayment(debtId, amount, currency, note, user.id, user.name)
+                .onSuccess { _statusMessage.value = "تم تسجيل الدفعة وتحديث الرصيد ✓" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun updateDebtDueDate(debtId: String, dueDateAt: Long?) {
+        viewModelScope.launch {
+            transactionRepository.updateDebtDueDate(debtId, dueDateAt)
+                .onSuccess {
+                    _statusMessage.value = if (dueDateAt != null) "تم تحديد موعد استحقاق الدين ✓" else "تمت إزالة موعد الاستحقاق"
+                }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun sharePartyStatementPdf(partyId: String, partyName: String, isCustomer: Boolean, balanceUsd: Double) {
+        viewModelScope.launch {
+            val prefs = preferencesRepository.preferences.first()
+            val partyDebts = uiState.value.debts.filter { it.partyId == partyId }
+            _pdfToShare.value = pdfGenerator.generateDebtStatementPdf(
+                partyName, isCustomer, balanceUsd, partyDebts, uiState.value.currentExchangeRate, prefs
+            )
+        }
+    }
+
+    fun addExpense(
+        category: String,
+        amount: Double,
+        currency: CurrencyCode,
+        isLoss: Boolean,
+        receiptUri: String?,
+        note: String?,
+        paymentMethod: String = "CASH",
+        attachmentName: String? = null
+    ) {
+        viewModelScope.launch {
+            val user = authRepository.activeSession.value?.user ?: return@launch
+            transactionRepository.addExpense(
+                category = category,
+                amount = amount,
+                currency = currency,
+                isOperatingLoss = isLoss,
+                receiptUri = receiptUri,
+                note = note,
+                userId = user.id,
+                userName = user.name,
+                paymentMethod = paymentMethod,
+                attachmentName = attachmentName
+            )
+                .onSuccess { _statusMessage.value = "تم تسجيل المصروف بنجاح" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun addWithdrawal(
+        amount: Double,
+        currency: CurrencyCode,
+        note: String?,
+        paymentMethod: String = "CASH"
+    ) {
+        viewModelScope.launch {
+            val user = authRepository.activeSession.value?.user ?: return@launch
+            transactionRepository.addOwnerWithdrawal(
+                amount = amount,
+                currency = currency,
+                note = note,
+                userId = user.id,
+                userName = user.name,
+                paymentMethod = paymentMethod
+            )
+                .onSuccess { _statusMessage.value = "تم تسجيل السحب الشخصي (منفصل عن المصاريف)" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun addCapital(type: String, amount: Double, currency: CurrencyCode, note: String?) {
+        viewModelScope.launch {
+            val user = authRepository.activeSession.value?.user ?: return@launch
+            transactionRepository.addCapitalEntry(type, amount, currency, note, user.id)
+                .onSuccess { _statusMessage.value = "تم تسجيل حركة رأس المال" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun closeCashRegister(actualUsd: Double, actualSyp: Double, note: String?) {
+        viewModelScope.launch {
+            val user = authRepository.activeSession.value?.user ?: return@launch
+            val today = NumberFormatter.todayDateKey()
+            val todayCashSalesUsd = uiState.value.salesInvoices
+                .filter { !it.isCancelled && !it.isDeleted && NumberFormatter.todayDateKey(it.createdAt) == today }
+                .sumOf { it.paidUsd }
+            val todayDebtCollectionsUsd = uiState.value.payments
+                .filter {
+                    !it.isDeleted &&
+                        it.direction == "IN" &&
+                        !it.note.orEmpty().startsWith("دفعة فاتورة مبيع") &&
+                        NumberFormatter.todayDateKey(it.createdAt) == today
+                }
+                .sumOf { it.amountUsd }
+            val todayCashPurchasesUsd = uiState.value.purchaseInvoices
+                .filter { !it.isCancelled && !it.isDeleted && NumberFormatter.todayDateKey(it.createdAt) == today }
+                .sumOf { it.paidUsd }
+            val todaySupplierPaymentsUsd = uiState.value.payments
+                .filter { !it.isDeleted && it.direction == "OUT" && NumberFormatter.todayDateKey(it.createdAt) == today }
+                .sumOf { it.amountUsd }
+            val todayExpensesUsd = uiState.value.expenses
+                .filter { !it.isDeleted && NumberFormatter.todayDateKey(it.expenseDateAt) == today }
+                .sumOf { it.amountUsd }
+            val todayWithdrawalsUsd = uiState.value.withdrawals
+                .filter { !it.isDeleted && NumberFormatter.todayDateKey(it.withdrawalDateAt) == today }
+                .sumOf { it.amountUsd }
+            val expectedUsd = (
+                todayCashSalesUsd + todayDebtCollectionsUsd -
+                    todayCashPurchasesUsd - todaySupplierPaymentsUsd - todayExpensesUsd - todayWithdrawalsUsd
+                )
+
+            transactionRepository.closeDailyCash(expectedUsd, actualUsd, 0.0, actualSyp, note, user.id, user.name)
+                .onSuccess { _statusMessage.value = "تم إغلاق الصندوق اليومي وحفظ المطابقة ✓" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun markNotificationRead(id: String) = viewModelScope.launch { transactionRepository.markNotificationRead(id) }
+    fun markAllNotificationsRead() = viewModelScope.launch { transactionRepository.markAllNotificationsRead() }
+
+    fun runNotificationChecksNow() {
+        viewModelScope.launch {
+            val summary = alertCheckRunner.runScheduledChecks(postSystemNotifications = true)
+            _statusMessage.value = "تم الفحص: ${summary.lowStockCount} صنف منخفض المخزون • ${summary.dueDebtsCount} دين مستحق/قريب"
+        }
+    }
+
+    fun setLowStockNotificationsEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setLowStockNotificationsEnabled(enabled) }
+    }
+
+    fun setDebtReminderNotificationsEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setDebtReminderNotificationsEnabled(enabled) }
+    }
+
+    fun setDebtReminderDaysAhead(days: Int) {
+        viewModelScope.launch { preferencesRepository.setDebtReminderDaysAhead(days) }
+    }
+
+    // Workers (Admin Only)
+    fun createWorker(name: String, pin: String, permissions: WorkerPermissions) {
+        viewModelScope.launch {
+            authRepository.createWorker(name, pin, permissions)
+                .onSuccess { _statusMessage.value = "تم إنشاء حساب العامل: ${it.name}" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun updateWorker(workerId: String, permissions: WorkerPermissions, newPin: String?) {
+        viewModelScope.launch {
+            authRepository.updateWorkerPermissions(workerId, permissions, newPin)
+                .onSuccess { _statusMessage.value = "تم تحديث صلاحيات العامل" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun toggleWorkerActive(workerId: String, active: Boolean) {
+        viewModelScope.launch {
+            authRepository.toggleWorkerActive(workerId, active)
+                .onSuccess { _statusMessage.value = if (active) "تم تفعيل العامل" else "تم إيقاف العامل" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    fun deleteWorker(workerId: String) {
+        viewModelScope.launch {
+            authRepository.deleteWorker(workerId)
+                .onSuccess { _statusMessage.value = "تم حذف العامل" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+
+    // Settings
+    fun updateStoreProfile(name: String, subtitle: String, phone: String, address: String, footer: String) {
+        viewModelScope.launch {
+            preferencesRepository.updateStoreProfile(name, subtitle, phone, address, footer)
+            _statusMessage.value = "تم حفظ بيانات المتجر"
+        }
+    }
+
+    fun updatePrinterConfig(type: PrinterConnectionType, address: String, name: String, width: PaperWidthMm) {
+        viewModelScope.launch {
+            preferencesRepository.updatePrinterConfig(type, address, name, width)
+            _statusMessage.value = "تم حفظ إعدادات الطابعة"
+        }
+    }
+
+    fun testThermalPrinter() {
+        viewModelScope.launch {
+            val prefs = preferencesRepository.preferences.first()
+            printerManager.printTestPage(prefs)
+                .onSuccess { _statusMessage.value = "تم إرسال صفحة الاختبار للطابعة بنجاح ✓" }
+                .onFailure { _statusMessage.value = "فشل اختبار الطابعة: ${it.localizedMessage}" }
+        }
+    }
+
+    fun updateBackupConfig(autoEnabled: Boolean, hour: Int, retention: Int) {
+        viewModelScope.launch {
+            preferencesRepository.updateBackupSettings(autoEnabled, hour, retention)
+            _statusMessage.value = "تم تحديث جدول النسخ الاحتياطي"
+        }
+    }
+
+    fun setSafBackupUri(uri: Uri) {
+        viewModelScope.launch {
+            preferencesRepository.setSafBackupTreeUri(uri.toString())
+            _statusMessage.value = "تم تحديد مجلد النسخ الاحتياطي المحلي بنجاح"
+        }
+    }
+
+    fun updateAdminSecurity(newPin: String?, biometricEnabled: Boolean, firebaseUser: FirebaseUser?) {
+        viewModelScope.launch {
+            authRepository.updateAdminSecurity(newPin, biometricEnabled, firebaseUser)
+                .onSuccess { _statusMessage.value = "تم تحديث إعدادات الأمان" }
+                .onFailure { _statusMessage.value = it.localizedMessage }
+        }
+    }
+}

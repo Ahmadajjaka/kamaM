@@ -1,0 +1,14 @@
+{
+  "appName": "خردوات المامو",
+  "appNameEn": "MAMO Accounting",
+  "fileName": "MAMO-Accounting.apk",
+  "versionName": "1.0",
+  "versionCode": 1,
+  "minSdk": 24,
+  "minAndroidVersion": "Android 7.0+",
+  "targetSdk": 36,
+  "architecture": "Offline-First Room + SQLCipher + Jetpack Compose",
+  "apkSizeLabel": "138 MB",
+  "defaultDownloadUrl": "https://github.com/Ahmadajjaka/Mmwm/releases/latest/download/MAMO-Accounting.apk",
+  "publishedOnGooglePlay": false
+}
