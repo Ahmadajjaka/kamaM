@@ -1,3 +1,4 @@
+
 import type { Locale, ScreenshotOrigin } from '../utils/landingHelpers';
 
 export interface ScreenshotItem {
@@ -47,10 +48,14 @@ export interface RemainingScreenEntry {
   label: Record<Locale, string>;
 }
 
+// مسارات متوافقة مع GitHub Pages والاستضافة المحلية
+const asset = (path: string): string =>
+  `${import.meta.env.BASE_URL}${path.replace(/^\/+/, '')}`;
+
 export const SCREENSHOT_GALLERY: ScreenshotItem[] = [
   {
     id: 'dashboard-dark',
-    imageSrc: '/assets/screenshots/01-dashboard-dark.jpg',
+    imageSrc: asset('assets/screenshots/01-dashboard-dark.jpg'),
     origin: 'device',
     screenCode: 'DashboardScreen.kt',
     aspectHint: 'portrait',
@@ -81,7 +86,7 @@ export const SCREENSHOT_GALLERY: ScreenshotItem[] = [
   },
   {
     id: 'quick-sale-dialog',
-    imageSrc: '/assets/screenshots/03-quick-sale-dialog.jpg',
+    imageSrc: asset('assets/screenshots/03-quick-sale-dialog.jpg'),
     origin: 'device',
     screenCode: 'QuickSaleDialog.kt',
     aspectHint: 'portrait',
@@ -112,7 +117,7 @@ export const SCREENSHOT_GALLERY: ScreenshotItem[] = [
   },
   {
     id: 'official-invoice-template',
-    imageSrc: '/assets/screenshots/07-official-invoice-template.png',
+    imageSrc: asset('assets/screenshots/07-official-invoice-template.png'),
     origin: 'concept',
     screenCode: 'MamoInvoiceArtRenderer.kt',
     aspectHint: 'document',
@@ -143,7 +148,7 @@ export const SCREENSHOT_GALLERY: ScreenshotItem[] = [
   },
   {
     id: 'dashboard-light-concept',
-    imageSrc: '/assets/screenshots/04-dashboard-light-concept.jpg',
+    imageSrc: asset('assets/screenshots/04-dashboard-light-concept.jpg'),
     origin: 'concept',
     screenCode: 'Dashboard Light Concept',
     aspectHint: 'portrait',
@@ -174,7 +179,7 @@ export const SCREENSHOT_GALLERY: ScreenshotItem[] = [
   },
   {
     id: 'login-screen-concept',
-    imageSrc: '/assets/screenshots/05-login-screen-concept.jpg',
+    imageSrc: asset('assets/screenshots/05-login-screen-concept.jpg'),
     origin: 'concept',
     screenCode: 'AuthAndSplashScreens.kt',
     aspectHint: 'portrait',
@@ -205,7 +210,7 @@ export const SCREENSHOT_GALLERY: ScreenshotItem[] = [
   },
   {
     id: 'splash-screen-art',
-    imageSrc: '/assets/screenshots/06-splash-screen-art.jpg',
+    imageSrc: asset('assets/screenshots/06-splash-screen-art.jpg'),
     origin: 'concept',
     screenCode: 'MamoGlassSplashAndLogin.kt',
     aspectHint: 'portrait',
@@ -702,3 +707,4 @@ export const SITE_COPY = {
     },
   },
 } as const;
+ 
